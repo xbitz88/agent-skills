@@ -120,12 +120,18 @@ const TOKEN_ALIASES = new Map(
   }),
 );
 
+// Tokens of two characters or fewer are dropped as noise, except these
+// domain acronyms users type and skill names carry ("ci-cd-and-automation",
+// "frontend-ui-engineering"); see #833. A short alias key also needs an entry
+// here, since the length filter runs before TOKEN_ALIASES.
+const SHORT_TERMS = new Set(['ui', 'ux', 'ci', 'cd', 'pr', 'db', 'qa']);
+
 function tokenize(text) {
   return text
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/[\s-]+/)
-    .filter((t) => t.length > 2 && !STOP.has(t))
+    .filter((t) => (t.length > 2 || SHORT_TERMS.has(t)) && !STOP.has(t))
     .map((t) => stem(TOKEN_ALIASES.get(t) || t));
 }
 
@@ -561,7 +567,7 @@ function extractExecutorModel(trace) {
 }
 
 function clearGradingSlot(base) {
-  for (const suffix of ['grading.json', 'grading.raw.txt', 'execution.raw.txt', 'execution.error.txt']) {
+  for (const suffix of ['grading.json', 'grading.raw.txt', 'grading.error.txt', 'execution.raw.txt', 'execution.error.txt']) {
     fs.rmSync(`${base}.${suffix}`, { force: true });
   }
 }
@@ -602,7 +608,20 @@ function gradeTrace(trace, ev, model) {
   ].join('\n\n');
   // The trace can be megabytes; pass the grader prompt via stdin, never
   // argv, or it would blow past the OS argument-size limit (E2BIG).
-  const raw = execFileSync('claude', ['-p', ...(model ? ['--model', model] : [])], { input: graderPrompt, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: GRADER_TIMEOUT_MS });
+  let raw;
+  try {
+    raw = execFileSync('claude', ['-p', ...(model ? ['--model', model] : [])], { input: graderPrompt, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: GRADER_TIMEOUT_MS });
+  } catch (error) {
+    // A timeout or crash is an ungraded outcome, not an exception: callers
+    // keep the evidence (the run's trace, a record's attempt) and continue.
+    const failure = `${error.code || `exit ${error.status ?? 'unknown'}`}: ${error.message}`;
+    return {
+      raw: String(error.stdout || ''),
+      grading: null,
+      gradingError: `grading incomplete: ${failure}`,
+      graderError: `${failure}\n${error.stderr || ''}`,
+    };
+  }
   let gradingError = 'grader returned invalid JSON';
   const grading = parseGrading(raw, ev.expectations, (reason) => { gradingError = reason; });
   return { raw, grading, ...(!grading ? { gradingError } : {}) };
@@ -719,9 +738,19 @@ function runBehavioral(skillName, dryRun, { record = false, model, evalId = null
       staged,
     }) : null;
     if (saved) console.log(`record saved -> ${saved.file}`);
-    const { raw, grading, gradingError } = saved
+    const { raw, grading, gradingError, graderError } = saved
       ? gradeRecorded(saved.file, saved.record, ev, model, false, gradeTrace)
       : gradeTrace(trace, ev, model);
+    if (graderError) {
+      // A grader timeout or crash after a paid executor run: keep the trace
+      // and whatever the grader printed, then move on to the next eval.
+      fs.writeFileSync(`${base}.execution.raw.txt`, trace);
+      fs.writeFileSync(`${base}.grading.raw.txt`, raw);
+      fs.writeFileSync(`${base}.grading.error.txt`, graderError);
+      console.log(`  ✗  eval ${ev.id}: ${gradingError}; execution and grading evidence retained`);
+      failures++;
+      continue;
+    }
     const runMeta = {
       executor_model: extractExecutorModel(trace),
       grader_model: 'unknown',
@@ -750,7 +779,32 @@ function runBehavioral(skillName, dryRun, { record = false, model, evalId = null
 // ---------- main ----------
 
 function main(args = process.argv.slice(2)) {
+  // Every option the runner reads. Booleans take no value; the rest consume
+  // the next argument, so a value that happens to look like a flag name is
+  // not mistaken for one.
+  const booleanOptions = new Set(['--dry-run', '--record']);
+  const knownOptions = new Set([
+    ...booleanOptions, '--behavioral', '--eval', '--min-rank1', '--regrade', '--rubric', '--model',
+  ]);
+  const seen = new Set();
+  for (let i = 0; i < args.length; i++) {
+    const option = args[i];
+    if (!knownOptions.has(option)) {
+      console.error(`${option.startsWith('-') ? 'Unknown option' : 'Unexpected argument'}: ${option}`);
+      process.exit(1);
+    }
+    if (seen.has(option)) {
+      console.error(`Duplicate option: ${option}`);
+      process.exit(1);
+    }
+    seen.add(option);
+    if (!booleanOptions.has(option) && args[i + 1] !== undefined && !args[i + 1].startsWith('--')) i++;
+  }
   const bIdx = args.indexOf('--behavioral');
+  if (bIdx !== -1 && (!args[bIdx + 1]?.trim() || args[bIdx + 1].startsWith('--'))) {
+    console.error('--behavioral requires a value');
+    process.exit(1);
+  }
   const evalIdx = args.indexOf('--eval');
   let evalId = null;
   if (evalIdx !== -1) {
@@ -791,10 +845,14 @@ function main(args = process.argv.slice(2)) {
   if (rankIdx !== -1) {
     const raw = args[rankIdx + 1];
     minRank1 = Number(raw);
-    if (raw === undefined || raw === '' || !Number.isFinite(minRank1) || minRank1 < 0 || minRank1 > 100) {
+    if (raw === undefined || !raw.trim() || !Number.isFinite(minRank1) || minRank1 < 0 || minRank1 > 100) {
       console.error('--min-rank1 must be a number from 0 to 100');
       process.exit(1);
     }
+  }
+  if (args.includes('--dry-run') && bIdx === -1) {
+    console.error('--dry-run applies only to behavioral evals and --regrade');
+    process.exit(1);
   }
   if (bIdx !== -1) {
     if (minRank1 !== null) {
